@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ["ubuntu-22.04", "ubuntu-22.04-arm", "macos-latest", "macos-26-intel"]
+        os: ["ubuntu-22.04", "ubuntu-22.04-arm", "macos-latest"]
         ruby: ["3.3", "3.4", "4.0"]
     runs-on: "${{ matrix.os }}"
     # Capture the rare watchdog "leaked terminate" anomaly (a next op spuriously

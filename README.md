@@ -557,7 +557,7 @@ Precompiled gems bundle V8 — no V8 build, no Rust toolchain — for Ruby 3.3, 
 and 4.0 on:
 
 - **Linux:** x86_64 and arm64 (aarch64)
-- **macOS:** arm64 (Apple silicon) and x86_64 (Intel)
+- **macOS:** arm64 (Apple silicon)
 
 ```ruby
 gem "rusty_racer"

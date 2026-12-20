@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **No precompiled gem for Intel macOS.** Apple ends Intel support with
+  macOS 27 and GitHub retires its Intel runners in 2027; on Intel macOS the
+  source gem builds the extension at install, as on any other platform
+  without a precompiled gem. Already published versions keep theirs.
+
 ## 0.2.9
 
 ### Added

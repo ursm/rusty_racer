@@ -1,9 +1,9 @@
 # The macOS half of the fiber stack-bounds work, on demand and on its own.
 #
 # Fiber bounds come from mach_vm_region there, which cannot be exercised from a
-# Linux checkout at all, so CI is the only oracle — and waiting out the 13-job
+# Linux checkout at all, so CI is the only oracle — and waiting out the whole
 # test matrix to learn one number is a poor iteration loop. This runs the fiber
-# tests on both macOS architectures and nothing else, then prints the numbers a
+# tests on macOS (Apple silicon) and nothing else, then prints the numbers a
 # failure would need, so a red run explains itself instead of just going red.
 #
 # workflow_dispatch only works once this file is on the default branch, hence the
@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ["macos-latest", "macos-26-intel"]
+        os: ["macos-latest"]
     runs-on: "${{ matrix.os }}"
     steps:
       - uses: "actions/checkout@v7"
