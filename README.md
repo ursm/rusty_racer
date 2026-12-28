@@ -29,7 +29,7 @@ Embed [V8](https://v8.dev/) in Ruby, built on [rusty_v8](https://crates.io/crate
   the isolate usable, instead of aborting the process. A heap runaway is caught
   even with no explicit `memory_limit` — V8's default ceiling raises instead of
   aborting.
-- **Precompiled gems** bundle V8 for Linux/macOS × Ruby 3.3–4.0 — no V8 build,
+- **Precompiled gems** bundle V8 for Linux/macOS × Ruby 3.3–4.1 — no V8 build,
   no Rust toolchain.
 
 ### Compared to mini_racer
@@ -554,7 +554,7 @@ of the same job.
 ## Installation
 
 Precompiled gems bundle V8 — no V8 build, no Rust toolchain — for Ruby 3.3, 3.4,
-and 4.0 on:
+4.0, and 4.1 on:
 
 - **Linux:** x86_64 and arm64 (aarch64)
 - **macOS:** arm64 (Apple silicon)

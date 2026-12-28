@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **Precompiled gems for Ruby 4.1.**
+
 ### Changed
 
 - **No precompiled gem for Intel macOS.** Apple ends Intel support with
