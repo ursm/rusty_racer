@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.2.10
+
+### Added
+
+- **Ruby 4.1**: the precompiled gems carry a build for it, and the source gem
+  compiles on it.
 
 ### Changed
 
