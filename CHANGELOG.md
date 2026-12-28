@@ -4,7 +4,8 @@
 
 ### Added
 
-- **Precompiled gems for Ruby 4.1.**
+- **Ruby 4.1**: the precompiled gems carry a build for it, and the source gem
+  compiles on it.
 
 ### Changed
 
