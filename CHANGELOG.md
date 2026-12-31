@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Isolates share their `Snapshot`'s bytes** rather than each holding a copy: the
+  blob's size less memory for every live isolate, and no copy to make as one
+  starts.
+
 ## 0.2.10
 
 ### Added

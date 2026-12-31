@@ -1265,22 +1265,27 @@ impl IsolateState {
 // touched at create (insert) and dispose (remove) — never per op (the runner
 // uses Core.iso_ptr) — so the global Mutex is uncontended on the hot path.
 //
-// OwnedIsolate is !Send, so it rides in a SendIso newtype: sound because the V8
+// OwnedIsolate is !Send, so it rides in a RegisteredIsolate: sound because the V8
 // isolate is only ever ENTERED/used on its owner Ruby thread (asserted per op);
 // the registry merely owns the box for its lifetime and moves only the pointer.
 // BOXED so the OwnedIsolate has a STABLE address — Core stashes a raw *mut
 // Isolate pointing INTO it (at the cxx_isolate NonNull), which a move would
 // dangle. As a `static` the map is never dropped at process exit, so a leaked
 // (never-disposed) isolate just leaks instead of aborting V8's drop assert.
-// The box is held purely for ownership (its Drop disposes V8) and is reached at
-// runtime through Core.iso_ptr, never by reading this field — hence allow(dead).
-#[allow(dead_code)]
-struct SendIso(Box<v8::OwnedIsolate>);
-unsafe impl Send for SendIso {}
+// Held purely for ownership — the box's Drop disposes V8, and it is reached at
+// runtime through Core.iso_ptr, never by reading this field — in the order the
+// fields drop in: the snapshot V8 was booted from, which it reads again for each
+// new context, goes after the isolate (never, for a leaked one).
+struct RegisteredIsolate {
+    _isolate: Box<v8::OwnedIsolate>,
+    _snapshot: Option<SnapshotBlob>,
+}
+unsafe impl Send for RegisteredIsolate {}
 
-static ISOLATES: std::sync::OnceLock<Mutex<HashMap<u32, SendIso>>> = std::sync::OnceLock::new();
+static ISOLATES: std::sync::OnceLock<Mutex<HashMap<u32, RegisteredIsolate>>> =
+    std::sync::OnceLock::new();
 
-fn isolates() -> &'static Mutex<HashMap<u32, SendIso>> {
+fn isolates() -> &'static Mutex<HashMap<u32, RegisteredIsolate>> {
     ISOLATES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -1314,11 +1319,11 @@ static LEAKED_ISOLATES: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 //
 // SharedRef<BackingStore> is NOT auto-Send (BackingStore is Send but not Sync, so
 // SharedPtrBase's `T: Sync` Send-bound is unmet). It rides in this struct with a
-// manual Send for the same reason as SendIso/IsoPtr: the registry only ever MOVES
-// the handle between owner threads (insert on the exporter's thread, remove on the
-// importer's) under the Mutex, never sharing &handle concurrently — and shared_ptr's
-// refcount is atomic, so dropping it on either thread is sound. No Sync impl: the
-// handle is never aliased across threads.
+// manual Send for the same reason as RegisteredIsolate/IsoPtr: the registry only
+// ever MOVES the handle between owner threads (insert on the exporter's thread,
+// remove on the importer's) under the Mutex, never sharing &handle concurrently —
+// and shared_ptr's refcount is atomic, so dropping it on either thread is sound. No
+// Sync impl: the handle is never aliased across threads.
 struct SendBackingStore {
     store: v8::SharedRef<v8::BackingStore>,
     shared: bool,
@@ -2089,7 +2094,29 @@ struct Context {
 // Context.new(snapshot:). warmup! re-snapshots with extra code to pre-compile.
 #[magnus::wrap(class = "RustyRacer::Snapshot")]
 struct Snapshot {
-    blob: RefCell<Vec<u8>>,
+    blob: RefCell<SnapshotBlob>,
+}
+
+// A startup blob's bytes, one copy for the Snapshot and every isolate booted from
+// it: V8 reads them in place for as long as the isolate lives, and never writes.
+// warmup! gives its Snapshot another blob and leaves this one to its isolates.
+#[derive(Clone)]
+struct SnapshotBlob(Arc<Vec<u8>>);
+
+impl SnapshotBlob {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self(Arc::new(bytes))
+    }
+
+    // The bytes as V8 takes them, borrowed.
+    //
+    // SAFETY: the 'static is a promise of the caller's — to hold a clone of this
+    // blob until the StartupData, and any isolate made from it, are gone.
+    unsafe fn startup_data(&self) -> v8::StartupData {
+        let bytes: &'static [u8] =
+            unsafe { std::slice::from_raw_parts(self.0.as_ptr(), self.0.len()) };
+        v8::StartupData::from(bytes)
+    }
 }
 
 // Context#compile_module result: a handle to a V8 module (by id).
@@ -2941,11 +2968,16 @@ fn attach_at_path(
 // NB: unlike Eval there is no watchdog here and the GVL is held throughout, so
 // |code| must be trusted setup — an infinite loop would freeze the whole Ruby
 // VM. Snapshot/warmup code is author-controlled, so that's an accepted tradeoff.
-fn build_snapshot(code: &str, base: Option<Vec<u8>>, warmup: bool) -> Result<Vec<u8>, String> {
+fn build_snapshot(
+    code: &str,
+    base: Option<&SnapshotBlob>,
+    warmup: bool,
+) -> Result<SnapshotBlob, String> {
     init_v8();
     let mut creator = match base {
-        Some(bytes) => v8::Isolate::snapshot_creator_from_existing_snapshot(
-            v8::StartupData::from(bytes),
+        Some(blob) => v8::Isolate::snapshot_creator_from_existing_snapshot(
+            // SAFETY: the creator is consumed below, within |base|'s borrow.
+            unsafe { blob.startup_data() },
             None,
             None,
         ),
@@ -2996,7 +3028,7 @@ fn build_snapshot(code: &str, base: Option<Vec<u8>>, warmup: bool) -> Result<Vec
     if let Some(e) = err {
         return Err(e);
     }
-    blob.map(|d| d.to_vec())
+    blob.map(|d| SnapshotBlob::new(d.to_vec()))
         .ok_or_else(|| "snapshot creation failed".to_string())
 }
 
@@ -3016,9 +3048,11 @@ impl Isolate {
         init_v8();
         // A snapshot blob bakes globalThis state in: the first Context::new (in
         // new_realm below) deserializes that default context for free.
-        let snapshot_bytes = snapshot.map(|s| s.blob.borrow().clone());
-        let mut create_params = match snapshot_bytes {
-            Some(bytes) => v8::CreateParams::default().snapshot_blob(v8::StartupData::from(bytes)),
+        let snapshot = snapshot.map(|s| s.blob.borrow().clone());
+        let mut create_params = match &snapshot {
+            // SAFETY: |snapshot| outlives the isolate — here as the older local, then
+            // beside it in its RegisteredIsolate.
+            Some(blob) => v8::CreateParams::default().snapshot_blob(unsafe { blob.startup_data() }),
             None => Default::default(),
         };
         // Cap V8's heap at the configured limit so its near-heap-limit callback
@@ -3082,7 +3116,13 @@ impl Isolate {
         // stack on the isolate thread before terminating (see timeout_interrupt).
         watchdog.set_iso_ptr(iso_ptr.0 as *mut c_void);
         let iso_id = NEXT_ISOLATE_ID.fetch_add(1, Ordering::SeqCst);
-        isolates().lock().unwrap().insert(iso_id, SendIso(boxed));
+        isolates().lock().unwrap().insert(
+            iso_id,
+            RegisteredIsolate {
+                _isolate: boxed,
+                _snapshot: snapshot,
+            },
+        );
         // Root the owner Thread VALUE so its address can't be reused while this
         // isolate lives (see RootedThread); the raw VALUE backs the fast per-op
         // owner check.
@@ -4542,15 +4582,16 @@ impl Snapshot {
         // (which could move/free the string) can run.
         let bytes = unsafe { blob.as_slice() }.to_vec();
         init_v8(); // is_valid() needs V8 initialized; idempotent.
-        let data = v8::StartupData::from(bytes);
-        if data.is_empty() || !data.is_valid() {
+        let blob = SnapshotBlob::new(bytes);
+        // SAFETY: dropped within this statement.
+        if blob.0.is_empty() || !unsafe { blob.startup_data() }.is_valid() {
             return Err(Error::new(
                 err_class(ruby, "SnapshotError"),
                 "invalid V8 snapshot blob (corrupt, truncated, or built for a different V8 version)",
             ));
         }
         Ok(Snapshot {
-            blob: RefCell::new(data.to_vec()),
+            blob: RefCell::new(blob),
         })
     }
 
@@ -4560,18 +4601,18 @@ impl Snapshot {
     // WarmUpSnapshotDataBlob contract). Spike: returns nil (csim returns self).
     fn warmup(ruby: &Ruby, rb_self: &Self, code: String) -> Result<(), Error> {
         let base = rb_self.blob.borrow().clone();
-        let blob = build_snapshot(&code, Some(base), true)
+        let blob = build_snapshot(&code, Some(&base), true)
             .map_err(|m| Error::new(err_class(ruby, "SnapshotError"), m))?;
         *rb_self.blob.borrow_mut() = blob;
         Ok(())
     }
 
     fn dump(ruby: &Ruby, rb_self: &Self) -> Value {
-        ruby.str_from_slice(&rb_self.blob.borrow()).as_value()
+        ruby.str_from_slice(&rb_self.blob.borrow().0).as_value()
     }
 
     fn size(&self) -> usize {
-        self.blob.borrow().len()
+        self.blob.borrow().0.len()
     }
 }
 

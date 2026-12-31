@@ -1532,6 +1532,46 @@ class RustyRacerTest < Minitest::Test
     assert_equal 'undefined', ctx.eval('typeof W') # warmup heap state NOT baked
   end
 
+  def test_an_isolate_outlives_the_snapshot_it_was_booted_from
+    # Each new realm is deserialized from the blob anew, so the isolate needs the
+    # bytes for as long as it lives, whatever becomes of the Snapshot — here given
+    # another blob by warmup!. (MALLOC_PERTURB_: glibc overwrites what is freed, so
+    # a blob gone too soon doesn't go on looking whole.)
+    out = ruby_subprocess(<<~'RUBY', env: {'MALLOC_PERTURB_' => '165'})
+      require 'rusty_racer'
+      snap = RustyRacer::Snapshot.new('globalThis.DATA = Array.from({length: 50000}, (_, i) => `x${i}`)')
+      iso  = RustyRacer::Isolate.new(snapshot: snap)
+      snap.warmup!('DATA.length')
+      puts iso.create_context.eval('DATA[49999]')
+      iso.context.reset
+      puts iso.context.eval('DATA[49999]')
+    RUBY
+
+    assert_predicate $?, :success?, out
+    assert_equal "x49999\nx49999\n", out
+  end
+
+  def test_isolates_share_one_copy_of_their_snapshot
+    skip 'reads /proc' unless File.exist?('/proc/self/smaps_rollup')
+
+    # A blob far larger than the rest of an isolate, in a string V8 keeps as is; what
+    # the isolates' own heaps take is theirs, and left out.
+    out = ruby_subprocess(<<~'RUBY')
+      require 'rusty_racer'
+      snap = RustyRacer::Snapshot.new('globalThis.S = Array.from({length: 1 << 20}, (_, i) => i.toString(36).padStart(16, "0")).join("|"); S.charCodeAt(0)')
+      rss  = -> { File.read('/proc/self/smaps_rollup')[/^Rss:\s+(\d+)/, 1].to_i * 1024 }
+      RustyRacer::Isolate.new(snapshot: snap).dispose
+      before = rss.()
+      isos   = Array.new(4) { RustyRacer::Isolate.new(snapshot: snap) }
+      grown  = rss.() - before - isos.sum { |iso| iso.heap_statistics[:total_heap_size] }
+      puts "#{snap.size} #{grown}"
+    RUBY
+
+    size, grown = out.split.map(&:to_i)
+    assert_operator size, :>, 16 << 20, out
+    assert_operator grown, :<, size, 'each isolate has a copy of the blob'
+  end
+
   def test_snapshot_with_broken_code_raises
     assert_raises(RustyRacer::SnapshotError) do
       RustyRacer::Snapshot.new("this is not valid js ===")
