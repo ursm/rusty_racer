@@ -2228,7 +2228,14 @@ fn init_v8() {
             std::env::var_os("RUSTY_RACER_WATCHDOG_DEBUG").is_some(),
             Ordering::Relaxed,
         );
-        let platform = v8::new_default_platform(0, false).make_shared();
+        // UNPROTECTED: the default platform puts V8's code and dispatch tables under a
+        // memory protection key (where the CPU has them), which is only for threads
+        // descended from the one that initialized V8. Isolates are built on any Ruby
+        // thread, whichever came first; and under M:N (RUBY_MN_THREADS) a thread may
+        // go on, wherever it gave the GVL up, on a native thread V8 has never run on,
+        // where the first access is a SEGV. What is given up is a hardening against a
+        // script that has corrupted V8's heap already.
+        let platform = v8::new_unprotected_default_platform(0, false).make_shared();
         // Keep a handle before handing ownership to V8, so ops can pump the foreground task
         // queue (FinalizationRegistry cleanup etc.). make_shared yields a refcounted SharedRef;
         // clone one into the static and give the other to V8.

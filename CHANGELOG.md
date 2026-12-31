@@ -17,6 +17,9 @@
   starts.
 - An isolate that can't be built for a fault of the binding, or for want of a
   thread, raises `RustyRacer::InternalError` instead of Ruby's `fatal`.
+- **V8 runs without memory protection keys** on the CPUs that have them: they
+  are for threads descended from the one that initialized V8, and an isolate
+  used under `RUBY_MN_THREADS=1` could find itself on another and crash.
 
 ## 0.2.10
 

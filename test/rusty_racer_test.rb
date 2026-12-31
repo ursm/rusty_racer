@@ -3836,6 +3836,27 @@ class RustyRacerTest < Minitest::Test
     TEXT
   end
 
+  def test_isolates_work_under_the_mn_scheduler
+    # There a Ruby thread that gave the GVL up may go on on another native thread,
+    # one V8 has never run on: the isolate built on the first is used on the second.
+    out = ruby_subprocess(<<~'RUBY', env: {'RUBY_MN_THREADS' => '1'})
+      require 'rusty_racer'
+      snapshot = RustyRacer::Snapshot.new('globalThis.DATA = Array.from({length: 40000}, (_, i) => ({s: `x${i}`})); class K { #p = 1; m() { return this.#p } }; globalThis.f = (i) => DATA[i].s + new K().m()')
+      threads = Array.new(5) do
+        Thread.new do
+          Array.new(40) do
+            iso = RustyRacer::Isolate.new(snapshot: snapshot)
+            iso.context.eval('f(39999)').tap { iso.dispose }
+          end
+        end
+      end
+      puts threads.flat_map(&:value).tally
+    RUBY
+
+    assert_predicate $?, :success?, out
+    assert_equal "#{{'x399991' => 200}}\n", out
+  end
+
   def test_the_process_can_end_while_an_isolate_is_built
     out = ruby_subprocess(DURING_BUILD + <<~'RUBY')
       at_exit { puts 'exiting' }
