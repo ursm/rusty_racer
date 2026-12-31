@@ -457,6 +457,12 @@ thread raises `RustyRacer::WrongThreadError` rather than corrupting the VM.
 One isolate per thread is the supported model; share work between threads by
 giving each thread its own isolate.
 
+The GVL is released while JavaScript runs, and while `Isolate.new` builds the
+isolate — milliseconds, from a large snapshot — so a thread that starts one doesn't
+stop the others. An interrupt that comes during either (`Thread#kill`,
+`Thread#raise`, a `Timeout`) is raised once it is over; an isolate still being
+built is disposed first.
+
 ### Fibers
 
 In-thread V8 runs on whatever stack the calling Ruby code is on — including a

@@ -2014,9 +2014,8 @@ struct Core {
     iso_ptr: IsoPtr,
     // Address of V8's conservative-GC-scan stack_start field (see
     // discover_scan_start_field), or 0 if discovery failed. StackScope writes the
-    // fiber region top here per fiber op so a GC scan stays mapped. Set once at
-    // creation, then read-only; AtomicUsize for shared &Core access.
-    scan_start_field: std::sync::atomic::AtomicUsize,
+    // fiber region top here per fiber op so a GC scan stays mapped.
+    scan_start_field: usize,
     // The stack limit currently installed in V8 for this isolate. StackScope
     // keeps it here because V8 exposes no getter and a nested op running on
     // another stack has to put the enclosing op's limit back. 0 before the first
@@ -2622,7 +2621,9 @@ unsafe extern "C" fn promise_reject_cb(message: v8::PromiseRejectMessage) {
 // An embedder-supplied hook run in every realm just after the host namespace is
 // installed, with the fresh realm's scope and context. Set once (OnceLock) by an
 // embedder that links rusty_racer as a library; None for standalone gem use. A
-// plain fn pointer so it stays Send + Sync with no allocation.
+// plain fn pointer so it stays Send + Sync with no allocation. It runs WITHOUT the
+// GVL for every realm, an isolate's first included, and on several threads at once
+// where they build isolates: it must touch nothing of Ruby's.
 pub type RealmInitHook = fn(&mut v8::PinScope<'_, '_, ()>, &v8::Global<v8::Context>, i32);
 static REALM_INIT_HOOK: std::sync::OnceLock<RealmInitHook> = std::sync::OnceLock::new();
 
@@ -3032,26 +3033,33 @@ fn build_snapshot(
         .ok_or_else(|| "snapshot creation failed".to_string())
 }
 
-impl Isolate {
-    // Build the isolate ON THIS (the calling Ruby) thread — no dedicated V8
-    // thread. The OwnedIsolate moves into the owner thread's ISOLATES registry;
-    // Core keeps its id + a stable raw ptr so `run` can open scopes on it. The
-    // isolate is thread-bound from here on (every op asserts the owner thread).
-    fn new(
-        ruby: &Ruby,
+// An isolate as `build` leaves it: booted, exited, and not yet any Core's.
+struct BuiltIsolate {
+    isolate: RegisteredIsolate,
+    iso_ptr: IsoPtr,
+    handle: v8::IsolateHandle,
+    watchdog: Arc<WatchdogShared>,
+    watchdog_join: std::thread::JoinHandle<()>,
+    scan_start_field: usize,
+}
+
+impl BuiltIsolate {
+    // Create the isolate, boot its main realm and exit it again. Runs WITHOUT the GVL
+    // (see Isolate::new), so nothing here, the embedder's realm hook included, may
+    // touch Ruby — and on one native thread from V8's enter to its exit. The isolate
+    // goes on top of whatever this thread has entered (Isolate.new inside another
+    // isolate's host callback) and comes off it again.
+    fn build(
         host_namespace: Option<String>,
-        snapshot: Option<magnus::typed_data::Obj<Snapshot>>,
-        timeout_ms: u64,
+        snapshot: Option<SnapshotBlob>,
         memory_limit: usize,
         explicit_microtasks: bool,
-    ) -> Result<magnus::typed_data::Obj<Self>, Error> {
-        init_v8();
+    ) -> Self {
         // A snapshot blob bakes globalThis state in: the first Context::new (in
         // new_realm below) deserializes that default context for free.
-        let snapshot = snapshot.map(|s| s.blob.borrow().clone());
         let mut create_params = match &snapshot {
-            // SAFETY: |snapshot| outlives the isolate — here as the older local, then
-            // beside it in its RegisteredIsolate.
+            // SAFETY: |snapshot| outlives the isolate — here as the parameter, dropped
+            // after every local; then beside it in its RegisteredIsolate.
             Some(blob) => v8::CreateParams::default().snapshot_blob(unsafe { blob.startup_data() }),
             None => Default::default(),
         };
@@ -3076,18 +3084,12 @@ impl Isolate {
         // Unhandled-rejection notifications route to the JS recorder, if one was
         // registered via NS.setPromiseRejectHandler (no-op otherwise).
         isolate.set_promise_reject_callback(promise_reject_cb);
-        let handle = isolate.thread_safe_handle();
         // Per-isolate state lives in the isolate's embedder slot (reached anywhere
         // via istate!(scope)). Seed it; keep a clone of the watchdog Arc so
         // dispose/Drop (which have no scope) can stop + join the thread.
         let state = IsolateState::new(host_namespace, !explicit_microtasks);
         let watchdog = Arc::clone(&state.watchdog);
         isolate.set_slot(state);
-        let watchdog_join = {
-            let shared = Arc::clone(&watchdog);
-            let handle = isolate.thread_safe_handle();
-            std::thread::spawn(move || watchdog_loop(shared, handle))
-        };
         // Boot the main realm (id 0) into the slot. new_realm reads the host
         // namespace from the slot (seeded above).
         {
@@ -3115,14 +3117,92 @@ impl Isolate {
         // timeout the loop requests an interrupt against this ptr to capture the JS
         // stack on the isolate thread before terminating (see timeout_interrupt).
         watchdog.set_iso_ptr(iso_ptr.0 as *mut c_void);
-        let iso_id = NEXT_ISOLATE_ID.fetch_add(1, Ordering::SeqCst);
-        isolates().lock().unwrap().insert(
-            iso_id,
-            RegisteredIsolate {
+        let handle = boxed.thread_safe_handle();
+        // Started once nothing but the spawn itself is left to panic: an unwind
+        // drops the isolate, but would leave the thread waiting for good.
+        let watchdog_join = {
+            let shared = Arc::clone(&watchdog);
+            let handle = handle.clone();
+            std::thread::spawn(move || watchdog_loop(shared, handle))
+        };
+        // Discover V8's conservative-GC-scan stack_start field once now, while the
+        // isolate is still ENTERED (so Heap/Stack are reachable and Enter has set
+        // the field to the native top, which the discovery verifies against). 0 if
+        // it can't be confirmed — the fiber scan-start override then stays off.
+        let real_isolate = unsafe { *(iso_ptr.0 as *const *mut c_void) };
+        let scan_start_field = discover_scan_start_field(real_isolate);
+        // v8::Isolate::new ENTERED the isolate (and the boot above needed it).
+        // EXIT it now: with several isolates created/disposed on one thread in
+        // any order, keeping each entered for life would break V8's LIFO
+        // enter/exit stack (an out-of-order drop aborts). Instead each op enters
+        // around its run (Core::run) and teardown re-enters just before drop.
+        unsafe { (*iso_ptr.0).exit() };
+        BuiltIsolate {
+            isolate: RegisteredIsolate {
                 _isolate: boxed,
                 _snapshot: snapshot,
             },
-        );
+            iso_ptr,
+            handle,
+            watchdog,
+            watchdog_join,
+            scan_start_field,
+        }
+    }
+}
+
+impl Isolate {
+    // Build the isolate ON THIS (the calling Ruby) thread — no dedicated V8
+    // thread. The OwnedIsolate moves into the ISOLATES registry; Core keeps its id
+    // + a stable raw ptr so `run` can open scopes on it. The isolate is
+    // thread-bound from here on (every op asserts the owner thread).
+    fn new(
+        ruby: &Ruby,
+        host_namespace: Option<String>,
+        snapshot: Option<magnus::typed_data::Obj<Snapshot>>,
+        timeout_ms: u64,
+        memory_limit: usize,
+        explicit_microtasks: bool,
+    ) -> Result<magnus::typed_data::Obj<Self>, Error> {
+        init_v8();
+        // Of Ruby's nothing goes into the build but copies: the blob is a shared
+        // hold on bytes of Rust's own, whatever becomes of the Snapshot meanwhile.
+        let snapshot = snapshot.map(|s| s.blob.borrow().clone());
+        // The build runs with the GVL RELEASED, as an op does (Core::run): booting
+        // from a large snapshot takes milliseconds, which are other Ruby threads'.
+        // A panic is caught before it can unwind through the extern "C" trampoline.
+        //
+        // An interrupt (Thread#kill, Thread#raise, a Timeout, the VM shutting down)
+        // that came meanwhile is raised as the GVL comes back, past every frame of
+        // ours — and the isolate just built would be nobody's. Hence the protect:
+        // the interrupt is held until the isolate has a Core, whose drop disposes it.
+        let mut built = None;
+        let interrupted = magnus::rb_sys::protect(|| {
+            without_gvl(|| {
+                built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    BuiltIsolate::build(host_namespace, snapshot, memory_limit, explicit_microtasks)
+                }))
+                .ok();
+            });
+            rb_sys::Qnil.into()
+        });
+        let Some(built) = built else {
+            interrupted?;
+            return Err(Error::new(
+                err_class(ruby, "InternalError"),
+                "internal error: building the isolate panicked",
+            ));
+        };
+        let BuiltIsolate {
+            isolate,
+            iso_ptr,
+            handle,
+            watchdog,
+            watchdog_join,
+            scan_start_field,
+        } = built;
+        let iso_id = NEXT_ISOLATE_ID.fetch_add(1, Ordering::SeqCst);
+        isolates().lock().unwrap().insert(iso_id, isolate);
         // Root the owner Thread VALUE so its address can't be reused while this
         // isolate lives (see RootedThread); the raw VALUE backs the fast per-op
         // owner check.
@@ -3142,7 +3222,7 @@ impl Isolate {
             owner: owner_thread.as_raw() as usize,
             _owner_root: RootedThread(BoxValue::new(owner_thread)),
             iso_ptr,
-            scan_start_field: std::sync::atomic::AtomicUsize::new(0),
+            scan_start_field,
             installed_stack_limit: std::sync::atomic::AtomicUsize::new(0),
             depth: std::sync::atomic::AtomicU32::new(0),
             roots: Opaque::from(roots),
@@ -3159,21 +3239,8 @@ impl Isolate {
         // (host fn / module resolver), which holds only a scope, can reach Core.
         // Pure slot access — no V8 handles — so reach it through the raw ptr.
         istate!(unsafe { &mut *core.iso_ptr.0 }).core_ptr = Arc::as_ptr(&core);
-        // Discover V8's conservative-GC-scan stack_start field once now, while the
-        // isolate is still ENTERED (so Heap/Stack are reachable and Enter has set
-        // the field to the native top, which the discovery verifies against). 0 if
-        // it can't be confirmed — the fiber scan-start override then stays off.
-        {
-            let real_isolate = unsafe { *(core.iso_ptr.0 as *const *mut c_void) };
-            core.scan_start_field
-                .store(discover_scan_start_field(real_isolate), Ordering::Relaxed);
-        }
-        // v8::Isolate::new ENTERED the isolate (and the boot above needed it).
-        // EXIT it now: with several isolates created/disposed on one thread in
-        // any order, keeping each entered for life would break V8's LIFO
-        // enter/exit stack (an out-of-order drop aborts). Instead each op enters
-        // around its run (Core::run) and teardown re-enters just before drop.
-        unsafe { (*core.iso_ptr.0).exit() };
+        // The Core owns the isolate now: an interrupt held since the build drops it.
+        interrupted?;
         // Wrap HERE rather than returning `Self` for magnus to wrap after this frame is
         // gone: wrapping allocates, and until the wrapper exists the roots array is
         // referenced only from the Arc<Core>'s malloc'd block, which Ruby does not scan.
@@ -3272,7 +3339,7 @@ impl Core {
             // native stack, whose next GC walks off the fiber's mapped top and
             // SEGVs. None at depth 0, where the value in the field belongs to the
             // previous, already-finished op and so is nothing to preserve.
-            let scan_start_field = self.scan_start_field.load(Ordering::Relaxed);
+            let scan_start_field = self.scan_start_field;
             let enclosing_scan_start = if depth > 0 && scan_start_field != 0 {
                 Some(unsafe { *(scan_start_field as *const usize) })
             } else {

@@ -4,9 +4,19 @@
 
 ### Changed
 
+- **`Isolate.new` releases the GVL** while V8 builds the isolate, as running
+  JavaScript does: other Ruby threads go on, and threads that each start an
+  isolate start them side by side. From a snapshot of 10 MB that is some 7 ms
+  each. An interrupt (`Thread#kill`, `Thread#raise`, a `Timeout`) that comes
+  meanwhile is raised as the build ends, and the isolate disposed.
+- **An embedder's realm init hook** (`set_realm_init_hook`) runs without the GVL
+  for an isolate's first realm too, as it did for every later one, and may run on
+  several threads at once.
 - **Isolates share their `Snapshot`'s bytes** rather than each holding a copy: the
   blob's size less memory for every live isolate, and no copy to make as one
   starts.
+- An isolate that can't be built for a fault of the binding, or for want of a
+  thread, raises `RustyRacer::InternalError` instead of Ruby's `fatal`.
 
 ## 0.2.10
 
