@@ -3769,9 +3769,9 @@ class RustyRacerTest < Minitest::Test
 
   def test_an_interrupted_op_still_balances_the_in_flight_count
     # rb_thread_call_without_gvl checks the thread's pending interrupts as it
-    # re-acquires the GVL, and a Thread#raise / Timeout / Ctrl-C landing there
-    # longjmps past everything written after the call — so the op's in-flight
-    # count has to be balanced INSIDE it. Missing that decrement is permanent and
+    # re-acquires the GVL, and a Thread#raise / Timeout / Ctrl-C landing there is
+    # raised by a longjmp — which must not get past the op's in-flight count being
+    # balanced. Missing that decrement is permanent and
     # silent: the isolate then looks like it has an op in flight forever, so no
     # later op is ever the outermost one (microtasks stop draining) and dispose
     # refuses for good.
@@ -3834,6 +3834,156 @@ class RustyRacerTest < Minitest::Test
       live=0 leaked=0
       built
     TEXT
+  end
+
+  def test_an_interrupt_before_an_operation_leaves_nothing_of_it
+    # Ruby checks interrupts as the GVL is given up too, and what is raised there
+    # comes before the operation has begun: it is not in flight, and what it was
+    # handed is released. From Ruby 4.1 on an interrupt held until a blocking
+    # operation is raised at that point; before, on the way out, as above.
+    out = ruby_subprocess(<<~'RUBY')
+      require 'rusty_racer'
+      interrupted = lambda do |error = ArgumentError, &op|
+        Thread.handle_interrupt(error => :on_blocking) do
+          Thread.current.raise(error, 'stop')
+          op.()
+        end
+        :missed
+      rescue error => e
+        e.message
+      end
+
+      iso = RustyRacer::Isolate.new
+      ctx = iso.context
+      puts interrupted.() { ctx.eval('1') }
+      # An operation that seems in flight for good keeps microtasks from draining,
+      # and the isolate from being disposed.
+      ctx.eval('globalThis.ran = false; Promise.resolve().then(() => { ran = true }); 0')
+      puts ctx.eval('ran')
+      # What it was to end can still be ended: a realm, an import(). (An interrupt is
+      # passed on by its having come, whatever its class.)
+      extra = iso.create_context
+      puts interrupted.(RustyRacer::ScriptTerminatedError) { extra.dispose }
+      extra.dispose
+      iso.low_memory_notification
+      puts iso.heap_statistics[:number_of_native_contexts]
+      import = nil
+      iso.dynamic_import_handler = ->(i) { import = i }
+      ctx.eval('globalThis.state = "pending"; import("x").catch((e) => { state = e }); 0')
+      puts interrupted.() { import.reject('rejected') }
+      import.reject('rejected')
+      puts ctx.eval('state')
+      iso.dispose
+
+      if File.exist?('/proc/self/smaps_rollup')
+        rss  = -> { File.read('/proc/self/smaps_rollup')[/^Rss:\s+(\d+)/, 1].to_i * 1024 }
+        blob = RustyRacer::Snapshot.new('globalThis.S = Array.from({length: 1 << 19}, (_, i) => i.toString(36).padStart(16, "0")).join("|"); S.charCodeAt(0)').dump
+        build = lambda do
+          snapshot = RustyRacer::Snapshot.load(blob)
+          raise 'missed' unless interrupted.() { RustyRacer::Isolate.new(snapshot: snapshot) } == 'stop'
+        end
+        3.times { build.(); GC.start }
+        before = rss.()
+        12.times { build.(); GC.start }
+        kept = (rss.() - before) / blob.bytesize
+        puts "blobs kept: #{kept}" if kept > 4
+      end
+      puts "live=#{RustyRacer.live_isolate_count}"
+    RUBY
+
+    assert_predicate $?, :success?, out
+    assert_equal %w[stop true stop 1 stop rejected live=0], out.split("\n")
+  end
+
+  def test_a_trap_handler_run_as_an_operation_begins_cannot_dispose_the_isolate
+    # Ruby runs trap handlers as the GVL is given up, by which time the operation has
+    # been let through and is about to enter the isolate. (Signals sent at random
+    # moments: most land elsewhere, where disposing is fine.)
+    out = ruby_subprocess(<<~'RUBY')
+      require 'rusty_racer'
+      iso = nil
+      Signal.trap(:USR1) do
+        iso&.dispose
+      rescue RustyRacer::Error
+        nil
+      end
+      pid    = Process.pid
+      sender = fork do
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 60
+        while Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+          sleep 0.0003
+          Process.kill(:USR1, pid)
+        end
+        Process.kill(:KILL, pid) # stuck in a disposed isolate
+      end
+      begin
+        400.times do
+          iso = RustyRacer::Isolate.new
+          args = Array.new(3000) { |i| i }
+          iso.context.eval('globalThis.f = () => 1; 1')
+          loop { iso.context.call('f', args) }
+        rescue RustyRacer::DisposedError
+          nil
+        end
+      ensure
+        Process.kill(:KILL, sender)
+      end
+      puts 'survived'
+    RUBY
+
+    assert_predicate $?, :success?, out
+    assert_equal "survived\n", out
+  end
+
+  def test_a_trap_handler_run_as_an_operation_ends_cannot_dispose_the_isolate
+    # …nor as it is taken back: the caller has yet to read what the operation left in
+    # the isolate. Here a signal that comes while a script runs into its timeout, whose
+    # stack the error carries; Ruby holds the handler until the script is over.
+    out = ruby_subprocess(<<~'RUBY', env: {'MALLOC_PERTURB_' => '165'})
+      require 'rusty_racer'
+      iso = nil
+      refused = 0
+      Signal.trap(:USR1) do
+        iso.dispose
+      rescue RustyRacer::Error
+        refused += 1
+      end
+      5.times do
+        iso = RustyRacer::Isolate.new(timeout_ms: 100)
+        Thread.new { sleep 0.03; Process.kill(:USR1, Process.pid) }
+        begin
+          iso.context.eval('function spin() { for (;;); } spin()')
+        rescue RustyRacer::ScriptTerminatedError => e
+          abort 'no stack' unless e.js_backtrace.first&.include?('spin')
+        end
+        iso.dispose
+      end
+      puts "refused #{refused}"
+    RUBY
+
+    assert_predicate $?, :success?, out
+    assert_equal "refused 5\n", out
+  end
+
+  def test_a_trap_handler_run_as_an_operation_ends_can_use_the_isolate
+    # The operation is over, so the handler's own is an outermost one: its microtasks
+    # drain, and running out of memory in it is its error, not the next operation's.
+    out = ruby_subprocess(<<~'RUBY')
+      require 'rusty_racer'
+      ctx = RustyRacer::Isolate.new(memory_limit: 64 << 20).context
+      Signal.trap(:USR1) do
+        ctx.eval('globalThis.ran = false; Promise.resolve().then(() => { ran = true }); 0')
+        puts ctx.eval('ran')
+        ctx.eval('const a = []; for (;;) a.push(new Array(1000).fill(Math.random()))')
+      rescue RustyRacer::Error => e
+        puts e.class
+      end
+      Thread.new { sleep 0.03; Process.kill(:USR1, Process.pid) }
+      puts ctx.eval('const end = Date.now() + 100; while (Date.now() < end); "over"')
+      puts ctx.eval('1 + 1')
+    RUBY
+
+    assert_equal %w[true RustyRacer::V8OutOfMemoryError over 2], out.split("\n")
   end
 
   def test_isolates_work_under_the_mn_scheduler

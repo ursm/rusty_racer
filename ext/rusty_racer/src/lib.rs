@@ -383,7 +383,19 @@ fn relabel_oom(reply: VmReply) -> VmReply {
 // ---------------------------------------------------------------------------
 // GVL plumbing — the unsafe boundary of the gem (two trampolines).
 // ---------------------------------------------------------------------------
-fn without_gvl<F, R>(f: F) -> R
+// Run |f| with the GVL released, and hold what Ruby raises meanwhile.
+//
+// Ruby checks the thread's interrupts (Thread#kill, Thread#raise, a Timeout, a trap
+// handler that raises) both as it gives the GVL up, before |f|, and as it takes it
+// back, and raises them by longjmp: past every frame of ours up to the method call,
+// their destructors skipped. rb_protect catches that here, where nothing is lost by
+// it, and the interrupt comes back as an Err for the caller to return once its own
+// state is in order, beside what |f| returned: None if it was never run.
+//
+// The caller must not drop that Err: a kill it swallowed is one CRuby never repeats.
+// Nor may it run Ruby code before returning it, which could clear the `$!` a held
+// jump goes on with.
+fn without_gvl<F, R>(f: F) -> (Option<R>, Result<(), Error>)
 where
     F: FnOnce() -> R,
 {
@@ -400,15 +412,19 @@ where
         f: Some(f),
         r: None,
     };
-    unsafe {
-        rb_sys::rb_thread_call_without_gvl(
-            Some(run::<F, R>),
-            &mut job as *mut _ as *mut c_void,
-            None, // spike: not interruptible by Thread#kill while waiting
-            null_mut(),
-        );
-    }
-    job.r.unwrap()
+    let data = &mut job as *mut _ as *mut c_void;
+    let interrupted = magnus::rb_sys::protect(|| {
+        unsafe {
+            rb_sys::rb_thread_call_without_gvl(
+                Some(run::<F, R>),
+                data,
+                None, // not interruptible by Thread#kill while |f| runs
+                null_mut(),
+            );
+        }
+        rb_sys::Qnil.into()
+    });
+    (job.r, interrupted.map(|_| ()))
 }
 
 // What handed control to Ruby. Carried through with_gvl for one reason: when
@@ -2028,6 +2044,10 @@ struct Core {
     // stack (bootstrap via callback_scope! onto the ambient scope). Bumped around
     // each `run`.
     depth: std::sync::atomic::AtomicU32,
+    // The ops that hold the isolate from being disposed: those of `depth`, and one
+    // that is about to begin or just over, as the GVL changes hands and a trap handler
+    // may run. The handler's own ops find the isolate idle, and `depth` 0.
+    held: std::sync::atomic::AtomicU32,
     // Everything this isolate keeps alive on the Ruby side — the attached host fns
     // and the dynamic-import handler — in one Array the wrappers MARK (and pin).
     // See the module header for why these must not be GC roots; ROOT_* for the
@@ -3178,22 +3198,13 @@ impl Isolate {
         // The build runs with the GVL RELEASED, as an op does (Core::run): booting
         // from a large snapshot takes milliseconds, which are other Ruby threads'.
         // A panic is caught before it can unwind through the extern "C" trampoline.
-        //
-        // An interrupt (Thread#kill, Thread#raise, a Timeout, the VM shutting down)
-        // that came meanwhile is raised as the GVL comes back, past every frame of
-        // ours — and the isolate just built would be nobody's. Hence the protect:
-        // the interrupt is held until the isolate has a Core, whose drop disposes it.
-        let mut built = None;
-        let interrupted = magnus::rb_sys::protect(|| {
-            without_gvl(|| {
-                built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    BuiltIsolate::build(host_namespace, snapshot, memory_limit, explicit_microtasks)
-                }))
-                .ok();
-            });
-            rb_sys::Qnil.into()
+        let (built, interrupted) = without_gvl(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                BuiltIsolate::build(host_namespace, snapshot, memory_limit, explicit_microtasks)
+            }))
+            .ok()
         });
-        let Some(built) = built else {
+        let Some(built) = built.flatten() else {
             interrupted?;
             return Err(Error::new(
                 err_class(ruby, "InternalError"),
@@ -3232,6 +3243,7 @@ impl Isolate {
             scan_start_field,
             installed_stack_limit: std::sync::atomic::AtomicUsize::new(0),
             depth: std::sync::atomic::AtomicU32::new(0),
+            held: std::sync::atomic::AtomicU32::new(0),
             roots: Opaque::from(roots),
             procs: Mutex::new(ProcTable::default()),
             released: Mutex::new(Vec::new()),
@@ -3246,7 +3258,8 @@ impl Isolate {
         // (host fn / module resolver), which holds only a scope, can reach Core.
         // Pure slot access — no V8 handles — so reach it through the raw ptr.
         istate!(unsafe { &mut *core.iso_ptr.0 }).core_ptr = Arc::as_ptr(&core);
-        // The Core owns the isolate now: an interrupt held since the build drops it.
+        // An interrupt that came during the build is raised now that the isolate has a
+        // Core, whose drop disposes it.
         interrupted?;
         // Wrap HERE rather than returning `Self` for magnus to wrap after this frame is
         // gone: wrapping allocates, and until the wrapper exists the roots array is
@@ -3290,19 +3303,27 @@ impl Core {
     }
 
     fn run(&self, ruby: &Ruby, request: Request) -> Result<VmReply, Error> {
+        let (reply, interrupted) = self.run_held(ruby, request)?;
+        interrupted?;
+        Ok(reply.expect("an operation nothing interrupted has a reply"))
+    }
+
+    // `run` for a caller with something of its own to settle before an interrupt goes
+    // on: that beside the reply, which is None only where the interrupt came before
+    // the op began (see without_gvl). The outer Err is an op refused, or panicked.
+    #[allow(clippy::type_complexity)]
+    fn run_held(
+        &self,
+        ruby: &Ruby,
+        request: Request,
+    ) -> Result<(Option<VmReply>, Result<(), Error>), Error> {
         self.ensure_owner_and_live(ruby)?;
         let iso = self.iso_ptr.0;
-        let depth = self.depth.fetch_add(1, Ordering::SeqCst);
-        // Drop any prior timeout's captured stack at the START of an OUTERMOST op,
-        // so it can't leak onto this op's error. Cleared only at depth 0 (not for
-        // nested ops) on purpose: a nested timeout's terminate is isolate-global
-        // and tears down the whole op stack, so EVERY frame's error (nested and the
-        // escalated outer one) should surface the same culprit — reply_value peeks
-        // (clones) rather than takes, leaving it readable for the outer frame until
-        // the next outermost op clears it here.
-        if depth == 0 {
-            istate!(unsafe { &mut *iso }).timeout_backtrace = None;
-        }
+        // Until the GVL is back: a trap handler may run as it is given up and as it is
+        // taken back, and its Isolate#dispose has to be refused — before the op it would
+        // free the isolate about to be entered, after it the slot our callers have yet
+        // to read (peek_timeout_backtrace, swap_instantiate).
+        self.held.fetch_add(1, Ordering::SeqCst);
         // EVERYTHING that touches V8 — enter, the scope, the JS run, the scope
         // drop, exit — happens inside ONE without_gvl, hence on ONE native thread
         // with no GVL boundary in between: M:N could otherwise migrate us to a
@@ -3316,7 +3337,18 @@ impl Core {
         // it here keeps enter/exit + depth balanced (None below) and lets run()
         // poison the isolate and raise instead of crashing the process.
         use std::panic::AssertUnwindSafe;
-        let reply: Option<VmReply> = without_gvl(|| {
+        let (reply, interrupted) = without_gvl(|| {
+            let depth = self.depth.fetch_add(1, Ordering::SeqCst);
+            // Drop any prior timeout's captured stack at the START of an OUTERMOST op,
+            // so it can't leak onto this op's error. Cleared only at depth 0 (not for
+            // nested ops) on purpose: a nested timeout's terminate is isolate-global
+            // and tears down the whole op stack, so EVERY frame's error (nested and the
+            // escalated outer one) should surface the same culprit — reply_value peeks
+            // (clones) rather than takes, leaving it readable for the outer frame until
+            // the next outermost op clears it here.
+            if depth == 0 {
+                istate!(unsafe { &mut *iso }).timeout_backtrace = None;
+            }
             // iso_ptr is *mut v8::Isolate = *mut NonNull<RealIsolate>; the raw
             // v8::Isolate* the C++ entry points want is that NonNull's value.
             let real_isolate = unsafe { *(iso as *const *mut c_void) };
@@ -3449,26 +3481,10 @@ impl Core {
                 }
                 reply
             };
-            // Everything that has to happen whatever else does goes HERE, inside
-            // the closure, rather than after without_gvl returns:
-            // rb_thread_call_without_gvl checks the thread's pending interrupts as
-            // it re-acquires the GVL, and a Thread#raise, a Timeout, or a Ctrl-C
-            // that lands there longjmps straight past everything written after the
-            // call.
-            //
-            // Balancing the fetch_add is one: a missed decrement is permanent and
-            // silent — the isolate then looks like it has an op in flight for the
-            // rest of its life, so no later op is ever the outermost one
-            // (microtasks stop draining, terminate flags stop being cleared) and
-            // dispose refuses forever. The op is finished by this point: the scope
-            // is dropped and the isolate exited in both branches above.
-            //
-            // Poisoning a panicked isolate is the other: None means the op left V8
-            // possibly inconsistent, and an interrupt arriving on top of that must
-            // not be what decides whether later ops are allowed to touch it. The
-            // raise below still reports it — the lock is safe with the GVL
-            // released, since every other holder takes it briefly and none waits
-            // on an op.
+            // Poison a panicked isolate: None means the op left V8 possibly
+            // inconsistent, so no later op may touch it, whatever the caller gets to
+            // hear — an interrupt goes first. (The lock is safe with the GVL released,
+            // since every other holder takes it briefly and none waits on an op.)
             if reply.is_none() {
                 self.shared.lock().unwrap().disposed = true;
             } else if depth == 0 {
@@ -3478,16 +3494,20 @@ impl Core {
             self.depth.fetch_sub(1, Ordering::SeqCst);
             reply
         });
+        // Whatever came of the op: a missed decrement is permanent and silent, the
+        // isolate refusing to be disposed for the rest of its life.
+        self.held.fetch_sub(1, Ordering::SeqCst);
         match reply {
-            Some(reply) => Ok(reply),
-            None => {
-                // The op panicked; the isolate was poisoned inside the closure
-                // above (every later op refuses) rather than risk using it.
+            // The op panicked; the isolate was poisoned inside the closure above (every
+            // later op refuses) rather than risk using it.
+            Some(None) => {
+                interrupted?;
                 Err(Error::new(
                     err_class(ruby, "InternalError"),
                     "internal error: operation panicked; the isolate has been disposed",
                 ))
             }
+            reply => Ok((reply.flatten(), interrupted)),
         }
     }
 
@@ -3879,12 +3899,19 @@ impl Core {
         i32::try_convert(id)
     }
 
-    fn dispose_context(&self, ruby: &Ruby, context_id: i32) -> Result<(), Error> {
-        let reply = self.run(ruby, Request::DisposeContext { context_id })?;
-        self.reply_value(ruby, reply)?;
-        self.release_context_procs(ruby, context_id);
-        self.disposed_realms.lock().unwrap().insert(context_id);
-        Ok(())
+    // Best-effort: a refusal (the isolate was disposed first, and the context went with
+    // it) is success. Whether the realm has been seen to, which it hasn't where an
+    // interrupt came before the op began — and that interrupt, no failure of dispose's.
+    fn dispose_context(&self, ruby: &Ruby, context_id: i32) -> (bool, Result<(), Error>) {
+        let Ok((reply, interrupted)) = self.run_held(ruby, Request::DisposeContext { context_id })
+        else {
+            return (true, Ok(()));
+        };
+        if let Some(VmReply::Done(Ok(_))) = reply {
+            self.release_context_procs(ruby, context_id);
+            self.disposed_realms.lock().unwrap().insert(context_id);
+        }
+        (reply.is_some(), interrupted)
     }
 
     // Thin ESM primitives. compile_module returns the new module's id.
@@ -3962,10 +3989,11 @@ impl Core {
         let reply = self.run(ruby, Request::InstantiateModule { module_id });
         // Reclaim THIS op's resolver error and restore the outer op's pair.
         let (_, resolver_err) = self.swap_instantiate(saved_resolve, saved_err);
+        let reply = reply?; // (an interrupt before the resolver's error)
         if let Some(exc) = resolver_err {
             return Err(Error::from(*exc));
         }
-        self.reply_value(ruby, reply?)
+        self.reply_value(ruby, reply)
     }
 
     fn evaluate_module(
@@ -4079,17 +4107,19 @@ impl Core {
     // Settle the waiting import() |import_id| (Request::SettleImport): whether it
     // was still waiting. A module is linked by |resolve| (parked as
     // instantiate_module parks its block, the outer op's put back after).
+    // Whether the op ran — the registry let go of the import then, whatever came of it
+    // (a terminated evaluation, say) — and its answer.
     fn settle_import(
         &self,
         ruby: &Ruby,
         import_id: u64,
         settle: Settle,
         resolve: Option<Proc>,
-    ) -> Result<bool, Error> {
+    ) -> Result<(bool, Result<bool, Error>), Error> {
         self.ensure_owner_and_live(ruby)?;
         let parked = resolve.map(|p| RootedProc(BoxValue::new(p)));
         let (saved_resolve, saved_err) = self.swap_instantiate(parked, None);
-        let reply = self.run(
+        let ran = self.run_held(
             ruby,
             Request::SettleImport {
                 import_id,
@@ -4098,14 +4128,20 @@ impl Core {
             },
         );
         self.swap_instantiate(saved_resolve, saved_err);
-        match reply? {
-            VmReply::Done(Ok(JsVal::Bool(settled))) => Ok(settled),
-            VmReply::Done(Err(e)) => Err(vm_err(ruby, e)),
+        let (reply, interrupted) = match ran {
+            Ok(ran) => ran,
+            Err(e) => return Ok((true, Err(e))),
+        };
+        let began = reply.is_some();
+        let answer = interrupted.and_then(|()| match reply {
+            Some(VmReply::Done(Ok(JsVal::Bool(settled)))) => Ok(settled),
+            Some(VmReply::Done(Err(e))) => Err(vm_err(ruby, e)),
             _ => Err(Error::new(
                 err_class(ruby, "InternalError"),
                 "internal: unexpected import reply",
             )),
-        }
+        });
+        Ok((began, answer))
     }
 
     // Classic script: compile, run, dispose.
@@ -4260,10 +4296,10 @@ impl Core {
             if shared.disposed {
                 return Ok(());
             }
-            // A dispose racing a live op on this isolate (depth > 0 = a host
-            // callback is on the V8 stack) would tear the isolate down mid-run
+            // A dispose racing a live op on this isolate (held > 0: from a host
+            // callback, or a trap handler) would tear the isolate down mid-run
             // and SEGV — refuse it, leaving the isolate usable.
-            if self.depth.load(Ordering::SeqCst) != 0 {
+            if self.held.load(Ordering::SeqCst) != 0 {
                 return Err(Error::new(
                     err_class(ruby, "Error"),
                     "RustyRacer: cannot dispose an isolate with an operation still in \
@@ -4310,7 +4346,7 @@ impl Drop for Core {
         // says why beats a fatal that doesn't. This is the quiet twin of
         // fatal_nesting_broken — same cause, but nothing ever came back to detect
         // it, so it surfaces here at teardown.
-        if self.depth.load(Ordering::SeqCst) != 0 {
+        if self.held.load(Ordering::SeqCst) != 0 {
             eprintln!(
                 "\n[rusty_racer] warning: an isolate is being discarded with an \
                  operation still in flight,\n\
@@ -4616,10 +4652,9 @@ impl Context {
         if rb_self.id == 0 || rb_self.disposed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        // Best-effort: if the isolate was disposed first, the context went with
-        // it, so a failed DisposeContext send is success — dispose stays quiet.
-        let _ = rb_self.core.dispose_context(ruby, rb_self.id);
-        Ok(())
+        let (disposed, interrupted) = rb_self.core.dispose_context(ruby, rb_self.id);
+        rb_self.disposed.store(disposed, Ordering::SeqCst);
+        interrupted
     }
     fn disposed(&self) -> bool {
         self.disposed.load(Ordering::SeqCst)
@@ -5187,10 +5222,10 @@ impl DynamicImport {
         if self.settled.load(Ordering::SeqCst) || self.core.is_disposed() {
             return Ok(false);
         }
-        // (…settled once the op has run, whatever it raised — a terminated evaluation's — as the registry let go of it)
-        self.core.ensure_owner_and_live(ruby)?;
-        let settled = self.core.settle_import(ruby, self.id, settle, resolve);
-        self.settled.store(true, Ordering::SeqCst);
+        let (ran, settled) = self.core.settle_import(ruby, self.id, settle, resolve)?;
+        if ran {
+            self.settled.store(true, Ordering::SeqCst);
+        }
         settled
     }
     // _resolve(module, block): settle it with |module| — linked by |block| where
