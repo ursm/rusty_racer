@@ -383,7 +383,19 @@ fn relabel_oom(reply: VmReply) -> VmReply {
 // ---------------------------------------------------------------------------
 // GVL plumbing — the unsafe boundary of the gem (two trampolines).
 // ---------------------------------------------------------------------------
-fn without_gvl<F, R>(f: F) -> R
+// Run |f| with the GVL released, and hold what Ruby raises meanwhile.
+//
+// Ruby checks the thread's interrupts (Thread#kill, Thread#raise, a Timeout, a trap
+// handler that raises) both as it gives the GVL up, before |f|, and as it takes it
+// back, and raises them by longjmp: past every frame of ours up to the method call,
+// their destructors skipped. rb_protect catches that here, where nothing is lost by
+// it, and the interrupt comes back as an Err for the caller to return once its own
+// state is in order, beside what |f| returned: None if it was never run.
+//
+// The caller must not drop that Err: a kill it swallowed is one CRuby never repeats.
+// Nor may it run Ruby code before returning it, which could clear the `$!` a held
+// jump goes on with.
+fn without_gvl<F, R>(f: F) -> (Option<R>, Result<(), Error>)
 where
     F: FnOnce() -> R,
 {
@@ -400,15 +412,19 @@ where
         f: Some(f),
         r: None,
     };
-    unsafe {
-        rb_sys::rb_thread_call_without_gvl(
-            Some(run::<F, R>),
-            &mut job as *mut _ as *mut c_void,
-            None, // spike: not interruptible by Thread#kill while waiting
-            null_mut(),
-        );
-    }
-    job.r.unwrap()
+    let data = &mut job as *mut _ as *mut c_void;
+    let interrupted = magnus::rb_sys::protect(|| {
+        unsafe {
+            rb_sys::rb_thread_call_without_gvl(
+                Some(run::<F, R>),
+                data,
+                None, // not interruptible by Thread#kill while |f| runs
+                null_mut(),
+            );
+        }
+        rb_sys::Qnil.into()
+    });
+    (job.r, interrupted.map(|_| ()))
 }
 
 // What handed control to Ruby. Carried through with_gvl for one reason: when
@@ -1265,22 +1281,27 @@ impl IsolateState {
 // touched at create (insert) and dispose (remove) — never per op (the runner
 // uses Core.iso_ptr) — so the global Mutex is uncontended on the hot path.
 //
-// OwnedIsolate is !Send, so it rides in a SendIso newtype: sound because the V8
+// OwnedIsolate is !Send, so it rides in a RegisteredIsolate: sound because the V8
 // isolate is only ever ENTERED/used on its owner Ruby thread (asserted per op);
 // the registry merely owns the box for its lifetime and moves only the pointer.
 // BOXED so the OwnedIsolate has a STABLE address — Core stashes a raw *mut
 // Isolate pointing INTO it (at the cxx_isolate NonNull), which a move would
 // dangle. As a `static` the map is never dropped at process exit, so a leaked
 // (never-disposed) isolate just leaks instead of aborting V8's drop assert.
-// The box is held purely for ownership (its Drop disposes V8) and is reached at
-// runtime through Core.iso_ptr, never by reading this field — hence allow(dead).
-#[allow(dead_code)]
-struct SendIso(Box<v8::OwnedIsolate>);
-unsafe impl Send for SendIso {}
+// Held purely for ownership — the box's Drop disposes V8, and it is reached at
+// runtime through Core.iso_ptr, never by reading this field — in the order the
+// fields drop in: the snapshot V8 was booted from, which it reads again for each
+// new context, goes after the isolate (never, for a leaked one).
+struct RegisteredIsolate {
+    _isolate: Box<v8::OwnedIsolate>,
+    _snapshot: Option<SnapshotBlob>,
+}
+unsafe impl Send for RegisteredIsolate {}
 
-static ISOLATES: std::sync::OnceLock<Mutex<HashMap<u32, SendIso>>> = std::sync::OnceLock::new();
+static ISOLATES: std::sync::OnceLock<Mutex<HashMap<u32, RegisteredIsolate>>> =
+    std::sync::OnceLock::new();
 
-fn isolates() -> &'static Mutex<HashMap<u32, SendIso>> {
+fn isolates() -> &'static Mutex<HashMap<u32, RegisteredIsolate>> {
     ISOLATES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -1314,11 +1335,11 @@ static LEAKED_ISOLATES: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 //
 // SharedRef<BackingStore> is NOT auto-Send (BackingStore is Send but not Sync, so
 // SharedPtrBase's `T: Sync` Send-bound is unmet). It rides in this struct with a
-// manual Send for the same reason as SendIso/IsoPtr: the registry only ever MOVES
-// the handle between owner threads (insert on the exporter's thread, remove on the
-// importer's) under the Mutex, never sharing &handle concurrently — and shared_ptr's
-// refcount is atomic, so dropping it on either thread is sound. No Sync impl: the
-// handle is never aliased across threads.
+// manual Send for the same reason as RegisteredIsolate/IsoPtr: the registry only
+// ever MOVES the handle between owner threads (insert on the exporter's thread,
+// remove on the importer's) under the Mutex, never sharing &handle concurrently —
+// and shared_ptr's refcount is atomic, so dropping it on either thread is sound. No
+// Sync impl: the handle is never aliased across threads.
 struct SendBackingStore {
     store: v8::SharedRef<v8::BackingStore>,
     shared: bool,
@@ -2009,9 +2030,8 @@ struct Core {
     iso_ptr: IsoPtr,
     // Address of V8's conservative-GC-scan stack_start field (see
     // discover_scan_start_field), or 0 if discovery failed. StackScope writes the
-    // fiber region top here per fiber op so a GC scan stays mapped. Set once at
-    // creation, then read-only; AtomicUsize for shared &Core access.
-    scan_start_field: std::sync::atomic::AtomicUsize,
+    // fiber region top here per fiber op so a GC scan stays mapped.
+    scan_start_field: usize,
     // The stack limit currently installed in V8 for this isolate. StackScope
     // keeps it here because V8 exposes no getter and a nested op running on
     // another stack has to put the enclosing op's limit back. 0 before the first
@@ -2024,6 +2044,10 @@ struct Core {
     // stack (bootstrap via callback_scope! onto the ambient scope). Bumped around
     // each `run`.
     depth: std::sync::atomic::AtomicU32,
+    // The ops that hold the isolate from being disposed: those of `depth`, and one
+    // that is about to begin or just over, as the GVL changes hands and a trap handler
+    // may run. The handler's own ops find the isolate idle, and `depth` 0.
+    held: std::sync::atomic::AtomicU32,
     // Everything this isolate keeps alive on the Ruby side — the attached host fns
     // and the dynamic-import handler — in one Array the wrappers MARK (and pin).
     // See the module header for why these must not be GC roots; ROOT_* for the
@@ -2089,7 +2113,29 @@ struct Context {
 // Context.new(snapshot:). warmup! re-snapshots with extra code to pre-compile.
 #[magnus::wrap(class = "RustyRacer::Snapshot")]
 struct Snapshot {
-    blob: RefCell<Vec<u8>>,
+    blob: RefCell<SnapshotBlob>,
+}
+
+// A startup blob's bytes, one copy for the Snapshot and every isolate booted from
+// it: V8 reads them in place for as long as the isolate lives, and never writes.
+// warmup! gives its Snapshot another blob and leaves this one to its isolates.
+#[derive(Clone)]
+struct SnapshotBlob(Arc<Vec<u8>>);
+
+impl SnapshotBlob {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self(Arc::new(bytes))
+    }
+
+    // The bytes as V8 takes them, borrowed.
+    //
+    // SAFETY: the 'static is a promise of the caller's — to hold a clone of this
+    // blob until the StartupData, and any isolate made from it, are gone.
+    unsafe fn startup_data(&self) -> v8::StartupData {
+        let bytes: &'static [u8] =
+            unsafe { std::slice::from_raw_parts(self.0.as_ptr(), self.0.len()) };
+        v8::StartupData::from(bytes)
+    }
 }
 
 // Context#compile_module result: a handle to a V8 module (by id).
@@ -2202,7 +2248,14 @@ fn init_v8() {
             std::env::var_os("RUSTY_RACER_WATCHDOG_DEBUG").is_some(),
             Ordering::Relaxed,
         );
-        let platform = v8::new_default_platform(0, false).make_shared();
+        // UNPROTECTED: the default platform puts V8's code and dispatch tables under a
+        // memory protection key (where the CPU has them), which is only for threads
+        // descended from the one that initialized V8. Isolates are built on any Ruby
+        // thread, whichever came first; and under M:N (RUBY_MN_THREADS) a thread may
+        // go on, wherever it gave the GVL up, on a native thread V8 has never run on,
+        // where the first access is a SEGV. What is given up is a hardening against a
+        // script that has corrupted V8's heap already.
+        let platform = v8::new_unprotected_default_platform(0, false).make_shared();
         // Keep a handle before handing ownership to V8, so ops can pump the foreground task
         // queue (FinalizationRegistry cleanup etc.). make_shared yields a refcounted SharedRef;
         // clone one into the static and give the other to V8.
@@ -2595,7 +2648,9 @@ unsafe extern "C" fn promise_reject_cb(message: v8::PromiseRejectMessage) {
 // An embedder-supplied hook run in every realm just after the host namespace is
 // installed, with the fresh realm's scope and context. Set once (OnceLock) by an
 // embedder that links rusty_racer as a library; None for standalone gem use. A
-// plain fn pointer so it stays Send + Sync with no allocation.
+// plain fn pointer so it stays Send + Sync with no allocation. It runs WITHOUT the
+// GVL for every realm, an isolate's first included, and on several threads at once
+// where they build isolates: it must touch nothing of Ruby's.
 pub type RealmInitHook = fn(&mut v8::PinScope<'_, '_, ()>, &v8::Global<v8::Context>, i32);
 static REALM_INIT_HOOK: std::sync::OnceLock<RealmInitHook> = std::sync::OnceLock::new();
 
@@ -2941,11 +2996,16 @@ fn attach_at_path(
 // NB: unlike Eval there is no watchdog here and the GVL is held throughout, so
 // |code| must be trusted setup — an infinite loop would freeze the whole Ruby
 // VM. Snapshot/warmup code is author-controlled, so that's an accepted tradeoff.
-fn build_snapshot(code: &str, base: Option<Vec<u8>>, warmup: bool) -> Result<Vec<u8>, String> {
+fn build_snapshot(
+    code: &str,
+    base: Option<&SnapshotBlob>,
+    warmup: bool,
+) -> Result<SnapshotBlob, String> {
     init_v8();
     let mut creator = match base {
-        Some(bytes) => v8::Isolate::snapshot_creator_from_existing_snapshot(
-            v8::StartupData::from(bytes),
+        Some(blob) => v8::Isolate::snapshot_creator_from_existing_snapshot(
+            // SAFETY: the creator is consumed below, within |base|'s borrow.
+            unsafe { blob.startup_data() },
             None,
             None,
         ),
@@ -2996,29 +3056,38 @@ fn build_snapshot(code: &str, base: Option<Vec<u8>>, warmup: bool) -> Result<Vec
     if let Some(e) = err {
         return Err(e);
     }
-    blob.map(|d| d.to_vec())
+    blob.map(|d| SnapshotBlob::new(d.to_vec()))
         .ok_or_else(|| "snapshot creation failed".to_string())
 }
 
-impl Isolate {
-    // Build the isolate ON THIS (the calling Ruby) thread — no dedicated V8
-    // thread. The OwnedIsolate moves into the owner thread's ISOLATES registry;
-    // Core keeps its id + a stable raw ptr so `run` can open scopes on it. The
-    // isolate is thread-bound from here on (every op asserts the owner thread).
-    fn new(
-        ruby: &Ruby,
+// An isolate as `build` leaves it: booted, exited, and not yet any Core's.
+struct BuiltIsolate {
+    isolate: RegisteredIsolate,
+    iso_ptr: IsoPtr,
+    handle: v8::IsolateHandle,
+    watchdog: Arc<WatchdogShared>,
+    watchdog_join: std::thread::JoinHandle<()>,
+    scan_start_field: usize,
+}
+
+impl BuiltIsolate {
+    // Create the isolate, boot its main realm and exit it again. Runs WITHOUT the GVL
+    // (see Isolate::new), so nothing here, the embedder's realm hook included, may
+    // touch Ruby — and on one native thread from V8's enter to its exit. The isolate
+    // goes on top of whatever this thread has entered (Isolate.new inside another
+    // isolate's host callback) and comes off it again.
+    fn build(
         host_namespace: Option<String>,
-        snapshot: Option<magnus::typed_data::Obj<Snapshot>>,
-        timeout_ms: u64,
+        snapshot: Option<SnapshotBlob>,
         memory_limit: usize,
         explicit_microtasks: bool,
-    ) -> Result<magnus::typed_data::Obj<Self>, Error> {
-        init_v8();
+    ) -> Self {
         // A snapshot blob bakes globalThis state in: the first Context::new (in
         // new_realm below) deserializes that default context for free.
-        let snapshot_bytes = snapshot.map(|s| s.blob.borrow().clone());
-        let mut create_params = match snapshot_bytes {
-            Some(bytes) => v8::CreateParams::default().snapshot_blob(v8::StartupData::from(bytes)),
+        let mut create_params = match &snapshot {
+            // SAFETY: |snapshot| outlives the isolate — here as the parameter, dropped
+            // after every local; then beside it in its RegisteredIsolate.
+            Some(blob) => v8::CreateParams::default().snapshot_blob(unsafe { blob.startup_data() }),
             None => Default::default(),
         };
         // Cap V8's heap at the configured limit so its near-heap-limit callback
@@ -3042,18 +3111,12 @@ impl Isolate {
         // Unhandled-rejection notifications route to the JS recorder, if one was
         // registered via NS.setPromiseRejectHandler (no-op otherwise).
         isolate.set_promise_reject_callback(promise_reject_cb);
-        let handle = isolate.thread_safe_handle();
         // Per-isolate state lives in the isolate's embedder slot (reached anywhere
         // via istate!(scope)). Seed it; keep a clone of the watchdog Arc so
         // dispose/Drop (which have no scope) can stop + join the thread.
         let state = IsolateState::new(host_namespace, !explicit_microtasks);
         let watchdog = Arc::clone(&state.watchdog);
         isolate.set_slot(state);
-        let watchdog_join = {
-            let shared = Arc::clone(&watchdog);
-            let handle = isolate.thread_safe_handle();
-            std::thread::spawn(move || watchdog_loop(shared, handle))
-        };
         // Boot the main realm (id 0) into the slot. new_realm reads the host
         // namespace from the slot (seeded above).
         {
@@ -3081,8 +3144,83 @@ impl Isolate {
         // timeout the loop requests an interrupt against this ptr to capture the JS
         // stack on the isolate thread before terminating (see timeout_interrupt).
         watchdog.set_iso_ptr(iso_ptr.0 as *mut c_void);
+        let handle = boxed.thread_safe_handle();
+        // Started once nothing but the spawn itself is left to panic: an unwind
+        // drops the isolate, but would leave the thread waiting for good.
+        let watchdog_join = {
+            let shared = Arc::clone(&watchdog);
+            let handle = handle.clone();
+            std::thread::spawn(move || watchdog_loop(shared, handle))
+        };
+        // Discover V8's conservative-GC-scan stack_start field once now, while the
+        // isolate is still ENTERED (so Heap/Stack are reachable and Enter has set
+        // the field to the native top, which the discovery verifies against). 0 if
+        // it can't be confirmed — the fiber scan-start override then stays off.
+        let real_isolate = unsafe { *(iso_ptr.0 as *const *mut c_void) };
+        let scan_start_field = discover_scan_start_field(real_isolate);
+        // v8::Isolate::new ENTERED the isolate (and the boot above needed it).
+        // EXIT it now: with several isolates created/disposed on one thread in
+        // any order, keeping each entered for life would break V8's LIFO
+        // enter/exit stack (an out-of-order drop aborts). Instead each op enters
+        // around its run (Core::run) and teardown re-enters just before drop.
+        unsafe { (*iso_ptr.0).exit() };
+        BuiltIsolate {
+            isolate: RegisteredIsolate {
+                _isolate: boxed,
+                _snapshot: snapshot,
+            },
+            iso_ptr,
+            handle,
+            watchdog,
+            watchdog_join,
+            scan_start_field,
+        }
+    }
+}
+
+impl Isolate {
+    // Build the isolate ON THIS (the calling Ruby) thread — no dedicated V8
+    // thread. The OwnedIsolate moves into the ISOLATES registry; Core keeps its id
+    // + a stable raw ptr so `run` can open scopes on it. The isolate is
+    // thread-bound from here on (every op asserts the owner thread).
+    fn new(
+        ruby: &Ruby,
+        host_namespace: Option<String>,
+        snapshot: Option<magnus::typed_data::Obj<Snapshot>>,
+        timeout_ms: u64,
+        memory_limit: usize,
+        explicit_microtasks: bool,
+    ) -> Result<magnus::typed_data::Obj<Self>, Error> {
+        init_v8();
+        // Of Ruby's nothing goes into the build but copies: the blob is a shared
+        // hold on bytes of Rust's own, whatever becomes of the Snapshot meanwhile.
+        let snapshot = snapshot.map(|s| s.blob.borrow().clone());
+        // The build runs with the GVL RELEASED, as an op does (Core::run): booting
+        // from a large snapshot takes milliseconds, which are other Ruby threads'.
+        // A panic is caught before it can unwind through the extern "C" trampoline.
+        let (built, interrupted) = without_gvl(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                BuiltIsolate::build(host_namespace, snapshot, memory_limit, explicit_microtasks)
+            }))
+            .ok()
+        });
+        let Some(built) = built.flatten() else {
+            interrupted?;
+            return Err(Error::new(
+                err_class(ruby, "InternalError"),
+                "internal error: building the isolate panicked",
+            ));
+        };
+        let BuiltIsolate {
+            isolate,
+            iso_ptr,
+            handle,
+            watchdog,
+            watchdog_join,
+            scan_start_field,
+        } = built;
         let iso_id = NEXT_ISOLATE_ID.fetch_add(1, Ordering::SeqCst);
-        isolates().lock().unwrap().insert(iso_id, SendIso(boxed));
+        isolates().lock().unwrap().insert(iso_id, isolate);
         // Root the owner Thread VALUE so its address can't be reused while this
         // isolate lives (see RootedThread); the raw VALUE backs the fast per-op
         // owner check.
@@ -3102,9 +3240,10 @@ impl Isolate {
             owner: owner_thread.as_raw() as usize,
             _owner_root: RootedThread(BoxValue::new(owner_thread)),
             iso_ptr,
-            scan_start_field: std::sync::atomic::AtomicUsize::new(0),
+            scan_start_field,
             installed_stack_limit: std::sync::atomic::AtomicUsize::new(0),
             depth: std::sync::atomic::AtomicU32::new(0),
+            held: std::sync::atomic::AtomicU32::new(0),
             roots: Opaque::from(roots),
             procs: Mutex::new(ProcTable::default()),
             released: Mutex::new(Vec::new()),
@@ -3119,21 +3258,9 @@ impl Isolate {
         // (host fn / module resolver), which holds only a scope, can reach Core.
         // Pure slot access — no V8 handles — so reach it through the raw ptr.
         istate!(unsafe { &mut *core.iso_ptr.0 }).core_ptr = Arc::as_ptr(&core);
-        // Discover V8's conservative-GC-scan stack_start field once now, while the
-        // isolate is still ENTERED (so Heap/Stack are reachable and Enter has set
-        // the field to the native top, which the discovery verifies against). 0 if
-        // it can't be confirmed — the fiber scan-start override then stays off.
-        {
-            let real_isolate = unsafe { *(core.iso_ptr.0 as *const *mut c_void) };
-            core.scan_start_field
-                .store(discover_scan_start_field(real_isolate), Ordering::Relaxed);
-        }
-        // v8::Isolate::new ENTERED the isolate (and the boot above needed it).
-        // EXIT it now: with several isolates created/disposed on one thread in
-        // any order, keeping each entered for life would break V8's LIFO
-        // enter/exit stack (an out-of-order drop aborts). Instead each op enters
-        // around its run (Core::run) and teardown re-enters just before drop.
-        unsafe { (*core.iso_ptr.0).exit() };
+        // An interrupt that came during the build is raised now that the isolate has a
+        // Core, whose drop disposes it.
+        interrupted?;
         // Wrap HERE rather than returning `Self` for magnus to wrap after this frame is
         // gone: wrapping allocates, and until the wrapper exists the roots array is
         // referenced only from the Arc<Core>'s malloc'd block, which Ruby does not scan.
@@ -3176,19 +3303,27 @@ impl Core {
     }
 
     fn run(&self, ruby: &Ruby, request: Request) -> Result<VmReply, Error> {
+        let (reply, interrupted) = self.run_held(ruby, request)?;
+        interrupted?;
+        Ok(reply.expect("an operation nothing interrupted has a reply"))
+    }
+
+    // `run` for a caller with something of its own to settle before an interrupt goes
+    // on: that beside the reply, which is None only where the interrupt came before
+    // the op began (see without_gvl). The outer Err is an op refused, or panicked.
+    #[allow(clippy::type_complexity)]
+    fn run_held(
+        &self,
+        ruby: &Ruby,
+        request: Request,
+    ) -> Result<(Option<VmReply>, Result<(), Error>), Error> {
         self.ensure_owner_and_live(ruby)?;
         let iso = self.iso_ptr.0;
-        let depth = self.depth.fetch_add(1, Ordering::SeqCst);
-        // Drop any prior timeout's captured stack at the START of an OUTERMOST op,
-        // so it can't leak onto this op's error. Cleared only at depth 0 (not for
-        // nested ops) on purpose: a nested timeout's terminate is isolate-global
-        // and tears down the whole op stack, so EVERY frame's error (nested and the
-        // escalated outer one) should surface the same culprit — reply_value peeks
-        // (clones) rather than takes, leaving it readable for the outer frame until
-        // the next outermost op clears it here.
-        if depth == 0 {
-            istate!(unsafe { &mut *iso }).timeout_backtrace = None;
-        }
+        // Until the GVL is back: a trap handler may run as it is given up and as it is
+        // taken back, and its Isolate#dispose has to be refused — before the op it would
+        // free the isolate about to be entered, after it the slot our callers have yet
+        // to read (peek_timeout_backtrace, swap_instantiate).
+        self.held.fetch_add(1, Ordering::SeqCst);
         // EVERYTHING that touches V8 — enter, the scope, the JS run, the scope
         // drop, exit — happens inside ONE without_gvl, hence on ONE native thread
         // with no GVL boundary in between: M:N could otherwise migrate us to a
@@ -3202,7 +3337,18 @@ impl Core {
         // it here keeps enter/exit + depth balanced (None below) and lets run()
         // poison the isolate and raise instead of crashing the process.
         use std::panic::AssertUnwindSafe;
-        let reply: Option<VmReply> = without_gvl(|| {
+        let (reply, interrupted) = without_gvl(|| {
+            let depth = self.depth.fetch_add(1, Ordering::SeqCst);
+            // Drop any prior timeout's captured stack at the START of an OUTERMOST op,
+            // so it can't leak onto this op's error. Cleared only at depth 0 (not for
+            // nested ops) on purpose: a nested timeout's terminate is isolate-global
+            // and tears down the whole op stack, so EVERY frame's error (nested and the
+            // escalated outer one) should surface the same culprit — reply_value peeks
+            // (clones) rather than takes, leaving it readable for the outer frame until
+            // the next outermost op clears it here.
+            if depth == 0 {
+                istate!(unsafe { &mut *iso }).timeout_backtrace = None;
+            }
             // iso_ptr is *mut v8::Isolate = *mut NonNull<RealIsolate>; the raw
             // v8::Isolate* the C++ entry points want is that NonNull's value.
             let real_isolate = unsafe { *(iso as *const *mut c_void) };
@@ -3232,7 +3378,7 @@ impl Core {
             // native stack, whose next GC walks off the fiber's mapped top and
             // SEGVs. None at depth 0, where the value in the field belongs to the
             // previous, already-finished op and so is nothing to preserve.
-            let scan_start_field = self.scan_start_field.load(Ordering::Relaxed);
+            let scan_start_field = self.scan_start_field;
             let enclosing_scan_start = if depth > 0 && scan_start_field != 0 {
                 Some(unsafe { *(scan_start_field as *const usize) })
             } else {
@@ -3335,26 +3481,10 @@ impl Core {
                 }
                 reply
             };
-            // Everything that has to happen whatever else does goes HERE, inside
-            // the closure, rather than after without_gvl returns:
-            // rb_thread_call_without_gvl checks the thread's pending interrupts as
-            // it re-acquires the GVL, and a Thread#raise, a Timeout, or a Ctrl-C
-            // that lands there longjmps straight past everything written after the
-            // call.
-            //
-            // Balancing the fetch_add is one: a missed decrement is permanent and
-            // silent — the isolate then looks like it has an op in flight for the
-            // rest of its life, so no later op is ever the outermost one
-            // (microtasks stop draining, terminate flags stop being cleared) and
-            // dispose refuses forever. The op is finished by this point: the scope
-            // is dropped and the isolate exited in both branches above.
-            //
-            // Poisoning a panicked isolate is the other: None means the op left V8
-            // possibly inconsistent, and an interrupt arriving on top of that must
-            // not be what decides whether later ops are allowed to touch it. The
-            // raise below still reports it — the lock is safe with the GVL
-            // released, since every other holder takes it briefly and none waits
-            // on an op.
+            // Poison a panicked isolate: None means the op left V8 possibly
+            // inconsistent, so no later op may touch it, whatever the caller gets to
+            // hear — an interrupt goes first. (The lock is safe with the GVL released,
+            // since every other holder takes it briefly and none waits on an op.)
             if reply.is_none() {
                 self.shared.lock().unwrap().disposed = true;
             } else if depth == 0 {
@@ -3364,16 +3494,20 @@ impl Core {
             self.depth.fetch_sub(1, Ordering::SeqCst);
             reply
         });
+        // Whatever came of the op: a missed decrement is permanent and silent, the
+        // isolate refusing to be disposed for the rest of its life.
+        self.held.fetch_sub(1, Ordering::SeqCst);
         match reply {
-            Some(reply) => Ok(reply),
-            None => {
-                // The op panicked; the isolate was poisoned inside the closure
-                // above (every later op refuses) rather than risk using it.
+            // The op panicked; the isolate was poisoned inside the closure above (every
+            // later op refuses) rather than risk using it.
+            Some(None) => {
+                interrupted?;
                 Err(Error::new(
                     err_class(ruby, "InternalError"),
                     "internal error: operation panicked; the isolate has been disposed",
                 ))
             }
+            reply => Ok((reply.flatten(), interrupted)),
         }
     }
 
@@ -3765,12 +3899,19 @@ impl Core {
         i32::try_convert(id)
     }
 
-    fn dispose_context(&self, ruby: &Ruby, context_id: i32) -> Result<(), Error> {
-        let reply = self.run(ruby, Request::DisposeContext { context_id })?;
-        self.reply_value(ruby, reply)?;
-        self.release_context_procs(ruby, context_id);
-        self.disposed_realms.lock().unwrap().insert(context_id);
-        Ok(())
+    // Best-effort: a refusal (the isolate was disposed first, and the context went with
+    // it) is success. Whether the realm has been seen to, which it hasn't where an
+    // interrupt came before the op began — and that interrupt, no failure of dispose's.
+    fn dispose_context(&self, ruby: &Ruby, context_id: i32) -> (bool, Result<(), Error>) {
+        let Ok((reply, interrupted)) = self.run_held(ruby, Request::DisposeContext { context_id })
+        else {
+            return (true, Ok(()));
+        };
+        if let Some(VmReply::Done(Ok(_))) = reply {
+            self.release_context_procs(ruby, context_id);
+            self.disposed_realms.lock().unwrap().insert(context_id);
+        }
+        (reply.is_some(), interrupted)
     }
 
     // Thin ESM primitives. compile_module returns the new module's id.
@@ -3848,10 +3989,11 @@ impl Core {
         let reply = self.run(ruby, Request::InstantiateModule { module_id });
         // Reclaim THIS op's resolver error and restore the outer op's pair.
         let (_, resolver_err) = self.swap_instantiate(saved_resolve, saved_err);
+        let reply = reply?; // (an interrupt before the resolver's error)
         if let Some(exc) = resolver_err {
             return Err(Error::from(*exc));
         }
-        self.reply_value(ruby, reply?)
+        self.reply_value(ruby, reply)
     }
 
     fn evaluate_module(
@@ -3965,17 +4107,19 @@ impl Core {
     // Settle the waiting import() |import_id| (Request::SettleImport): whether it
     // was still waiting. A module is linked by |resolve| (parked as
     // instantiate_module parks its block, the outer op's put back after).
+    // Whether the op ran — the registry let go of the import then, whatever came of it
+    // (a terminated evaluation, say) — and its answer.
     fn settle_import(
         &self,
         ruby: &Ruby,
         import_id: u64,
         settle: Settle,
         resolve: Option<Proc>,
-    ) -> Result<bool, Error> {
+    ) -> Result<(bool, Result<bool, Error>), Error> {
         self.ensure_owner_and_live(ruby)?;
         let parked = resolve.map(|p| RootedProc(BoxValue::new(p)));
         let (saved_resolve, saved_err) = self.swap_instantiate(parked, None);
-        let reply = self.run(
+        let ran = self.run_held(
             ruby,
             Request::SettleImport {
                 import_id,
@@ -3984,14 +4128,20 @@ impl Core {
             },
         );
         self.swap_instantiate(saved_resolve, saved_err);
-        match reply? {
-            VmReply::Done(Ok(JsVal::Bool(settled))) => Ok(settled),
-            VmReply::Done(Err(e)) => Err(vm_err(ruby, e)),
+        let (reply, interrupted) = match ran {
+            Ok(ran) => ran,
+            Err(e) => return Ok((true, Err(e))),
+        };
+        let began = reply.is_some();
+        let answer = interrupted.and_then(|()| match reply {
+            Some(VmReply::Done(Ok(JsVal::Bool(settled)))) => Ok(settled),
+            Some(VmReply::Done(Err(e))) => Err(vm_err(ruby, e)),
             _ => Err(Error::new(
                 err_class(ruby, "InternalError"),
                 "internal: unexpected import reply",
             )),
-        }
+        });
+        Ok((began, answer))
     }
 
     // Classic script: compile, run, dispose.
@@ -4146,10 +4296,10 @@ impl Core {
             if shared.disposed {
                 return Ok(());
             }
-            // A dispose racing a live op on this isolate (depth > 0 = a host
-            // callback is on the V8 stack) would tear the isolate down mid-run
+            // A dispose racing a live op on this isolate (held > 0: from a host
+            // callback, or a trap handler) would tear the isolate down mid-run
             // and SEGV — refuse it, leaving the isolate usable.
-            if self.depth.load(Ordering::SeqCst) != 0 {
+            if self.held.load(Ordering::SeqCst) != 0 {
                 return Err(Error::new(
                     err_class(ruby, "Error"),
                     "RustyRacer: cannot dispose an isolate with an operation still in \
@@ -4196,7 +4346,7 @@ impl Drop for Core {
         // says why beats a fatal that doesn't. This is the quiet twin of
         // fatal_nesting_broken — same cause, but nothing ever came back to detect
         // it, so it surfaces here at teardown.
-        if self.depth.load(Ordering::SeqCst) != 0 {
+        if self.held.load(Ordering::SeqCst) != 0 {
             eprintln!(
                 "\n[rusty_racer] warning: an isolate is being discarded with an \
                  operation still in flight,\n\
@@ -4502,10 +4652,9 @@ impl Context {
         if rb_self.id == 0 || rb_self.disposed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        // Best-effort: if the isolate was disposed first, the context went with
-        // it, so a failed DisposeContext send is success — dispose stays quiet.
-        let _ = rb_self.core.dispose_context(ruby, rb_self.id);
-        Ok(())
+        let (disposed, interrupted) = rb_self.core.dispose_context(ruby, rb_self.id);
+        rb_self.disposed.store(disposed, Ordering::SeqCst);
+        interrupted
     }
     fn disposed(&self) -> bool {
         self.disposed.load(Ordering::SeqCst)
@@ -4542,15 +4691,16 @@ impl Snapshot {
         // (which could move/free the string) can run.
         let bytes = unsafe { blob.as_slice() }.to_vec();
         init_v8(); // is_valid() needs V8 initialized; idempotent.
-        let data = v8::StartupData::from(bytes);
-        if data.is_empty() || !data.is_valid() {
+        let blob = SnapshotBlob::new(bytes);
+        // SAFETY: dropped within this statement.
+        if blob.0.is_empty() || !unsafe { blob.startup_data() }.is_valid() {
             return Err(Error::new(
                 err_class(ruby, "SnapshotError"),
                 "invalid V8 snapshot blob (corrupt, truncated, or built for a different V8 version)",
             ));
         }
         Ok(Snapshot {
-            blob: RefCell::new(data.to_vec()),
+            blob: RefCell::new(blob),
         })
     }
 
@@ -4560,18 +4710,18 @@ impl Snapshot {
     // WarmUpSnapshotDataBlob contract). Spike: returns nil (csim returns self).
     fn warmup(ruby: &Ruby, rb_self: &Self, code: String) -> Result<(), Error> {
         let base = rb_self.blob.borrow().clone();
-        let blob = build_snapshot(&code, Some(base), true)
+        let blob = build_snapshot(&code, Some(&base), true)
             .map_err(|m| Error::new(err_class(ruby, "SnapshotError"), m))?;
         *rb_self.blob.borrow_mut() = blob;
         Ok(())
     }
 
     fn dump(ruby: &Ruby, rb_self: &Self) -> Value {
-        ruby.str_from_slice(&rb_self.blob.borrow()).as_value()
+        ruby.str_from_slice(&rb_self.blob.borrow().0).as_value()
     }
 
     fn size(&self) -> usize {
-        self.blob.borrow().len()
+        self.blob.borrow().0.len()
     }
 }
 
@@ -5072,10 +5222,10 @@ impl DynamicImport {
         if self.settled.load(Ordering::SeqCst) || self.core.is_disposed() {
             return Ok(false);
         }
-        // (…settled once the op has run, whatever it raised — a terminated evaluation's — as the registry let go of it)
-        self.core.ensure_owner_and_live(ruby)?;
-        let settled = self.core.settle_import(ruby, self.id, settle, resolve);
-        self.settled.store(true, Ordering::SeqCst);
+        let (ran, settled) = self.core.settle_import(ruby, self.id, settle, resolve)?;
+        if ran {
+            self.settled.store(true, Ordering::SeqCst);
+        }
         settled
     }
     // _resolve(module, block): settle it with |module| — linked by |block| where

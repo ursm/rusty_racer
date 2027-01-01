@@ -543,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_racer"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "libc",
  "magnus",

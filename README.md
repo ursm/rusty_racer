@@ -349,7 +349,10 @@ and expose `#cached_data` / `#cache_rejected?` / `#create_code_cache`.
 Also available:
 
 - **`Snapshot`** — startup blobs: boot an isolate from a baked-in heap and code
-  cache.
+  cache. Isolates alive at the same time have to be booted from the same
+  `Snapshot` (or a `Snapshot.load` of one `dump`): V8 shares one read-only heap
+  among them, and two blobs, or a blob and none, can crash the process — call
+  `warmup!`, which makes another blob, before the first of them.
 - **`Isolate#create_context`** — an extra realm with its own globals, sharing the
   isolate's heap. All realms are mutually same-origin (with a host namespace,
   `NS.contextGlobal(id)` reaches another realm's `globalThis`, like a same-origin
@@ -454,8 +457,17 @@ thread raises `RustyRacer::WrongThreadError` rather than corrupting the VM.
   `RustyRacer.leaked_isolate_count` (and `RustyRacer.live_isolate_count`) to
   confirm a long-running, thread-churning workload isn't leaking.
 
+- **Fork before the first isolate.** V8 doesn't survive a `fork`: once a process
+  has initialized it, `Isolate.new` crashes in its children.
+
 One isolate per thread is the supported model; share work between threads by
 giving each thread its own isolate.
+
+The GVL is released while JavaScript runs, and while `Isolate.new` builds the
+isolate — milliseconds, from a large snapshot — so a thread that starts one doesn't
+stop the others. An interrupt that comes during either (`Thread#kill`,
+`Thread#raise`, a `Timeout`) is raised once it is over; an isolate still being
+built is disposed first.
 
 ### Fibers
 

@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.2.11
+
+### Changed
+
+- **`Isolate.new` releases the GVL** while V8 builds the isolate, as running
+  JavaScript does: other Ruby threads go on, and threads that each start an
+  isolate start them side by side. From a snapshot of 10 MB that is some 7 ms
+  each. An interrupt (`Thread#kill`, `Thread#raise`, a `Timeout`) that comes
+  meanwhile is raised as the build ends, and the isolate disposed.
+- **An embedder's realm init hook** (`set_realm_init_hook`) runs without the GVL
+  for an isolate's first realm too, as it did for every later one, and may run on
+  several threads at once.
+- **Isolates share their `Snapshot`'s bytes** rather than each holding a copy: the
+  blob's size less memory for every live isolate, and no copy to make as one
+  starts.
+- An isolate that can't be built for a fault of the binding, or for want of a
+  thread, raises `RustyRacer::InternalError` instead of Ruby's `fatal`.
+- **V8 runs without memory protection keys** on the CPUs that have them: they
+  are for threads descended from the one that initialized V8, and an isolate
+  used under `RUBY_MN_THREADS=1` could find itself on another and crash.
+
+### Fixed
+
+- **An interrupt that comes as an operation begins** no longer leaves the isolate
+  with an operation in flight for good (microtasks never drained, `#dispose`
+  refused); one that comes as it ends no longer leaks its result, nor leaves an
+  interrupted `Module#instantiate`'s block in place of the outer one's.
+- `Context#dispose` doesn't swallow an interrupt; and it, or the settling of a
+  `DynamicImport`, interrupted before it began can be asked for again.
+- **A trap handler that disposes the isolate** as an operation of the interrupted
+  thread ends is refused, as in the middle of one, instead of freeing what the
+  operation's caller has yet to read.
+
 ## 0.2.10
 
 ### Added
