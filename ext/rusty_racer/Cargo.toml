@@ -24,7 +24,7 @@ crate-type = ["lib", "cdylib"]
 # puts back the `$!` it found by rb_set_errinfo, which raises a TypeError where that
 # is no exception but the mark of a Thread#kill a callback swallowed
 # (test_a_kill_swallowed_by_a_callback_does_not_take_the_process_with_it).
-magnus = { version = "=0.8.3", features = ["rb-sys"] }
+magnus = { version = "=0.9.5", features = ["rb-sys"] }
 rb-sys = "0.9"
 # simdutf: SIMD-accelerated UTF-8/UTF-16 transcoding in rusty_v8's String
 # conversion (to_rust_string_lossy etc.), the path every V8->Ruby string crosses.
