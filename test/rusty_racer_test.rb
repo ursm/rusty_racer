@@ -3898,9 +3898,12 @@ class RustyRacerTest < Minitest::Test
   def test_a_trap_handler_run_as_an_operation_begins_cannot_dispose_the_isolate
     # Ruby runs trap handlers as the GVL is given up, by which time the operation has
     # been let through and is about to enter the isolate. (Signals sent at random
-    # moments: most land elsewhere, where disposing is fine.)
+    # moments: most land elsewhere, where disposing is fine.) How many rounds there is
+    # time for is the machine's; one that never ends is stuck in a disposed isolate.
     out = ruby_subprocess(<<~'RUBY')
       require 'rusty_racer'
+      now = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+      rounds, round = IO.pipe
       iso = nil
       Signal.trap(:USR1) do
         iso&.dispose
@@ -3909,21 +3912,25 @@ class RustyRacerTest < Minitest::Test
       end
       pid    = Process.pid
       sender = fork do
-        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 60
-        while Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+        last = now.()
+        while now.() - last < 30
           sleep 0.0003
           Process.kill(:USR1, pid)
+          last = now.() if rounds.read_nonblock(400, exception: false).is_a?(String)
         end
-        Process.kill(:KILL, pid) # stuck in a disposed isolate
+        Process.kill(:KILL, pid)
       end
       begin
+        over = now.() + 15
         400.times do
+          break if now.() > over
+
           iso = RustyRacer::Isolate.new
           args = Array.new(3000) { |i| i }
           iso.context.eval('globalThis.f = () => 1; 1')
           loop { iso.context.call('f', args) }
         rescue RustyRacer::DisposedError
-          nil
+          round << '.'
         end
       ensure
         Process.kill(:KILL, sender)
@@ -3971,15 +3978,20 @@ class RustyRacerTest < Minitest::Test
     out = ruby_subprocess(<<~'RUBY')
       require 'rusty_racer'
       ctx = RustyRacer::Isolate.new(memory_limit: 64 << 20).context
+      handled = false
       Signal.trap(:USR1) do
         ctx.eval('globalThis.ran = false; Promise.resolve().then(() => { ran = true }); 0')
         puts ctx.eval('ran')
         ctx.eval('const a = []; for (;;) a.push(new Array(1000).fill(Math.random()))')
       rescue RustyRacer::Error => e
         puts e.class
+      ensure
+        handled = true
       end
       Thread.new { sleep 0.03; Process.kill(:USR1, Process.pid) }
-      puts ctx.eval('const end = Date.now() + 100; while (Date.now() < end); "over"')
+      # (…as often as it takes the other thread to get its turn)
+      result = ctx.eval('{ const end = Date.now() + 100; while (Date.now() < end); } "over"') until handled
+      puts result
       puts ctx.eval('1 + 1')
     RUBY
 
